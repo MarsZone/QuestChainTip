@@ -576,6 +576,44 @@ function T:CycleLabel()
     return string.format("%d/%d", self.cycleIndex or 1, #list)
 end
 
+---盯住这个图标的 OnLeave —— 这是最准的"鼠标走开了"信号，比轮询距离可靠得多。
+---（Questie 的图标自己会设 OnLeave，我们包一层，先跑它的再跑我们的）
+function T:AttachIconWatch(icon)
+    if not icon or icon.__qctWatched then return end
+    if type(icon.GetScript) ~= "function" or type(icon.SetScript) ~= "function" then return end
+
+    local ok, original = pcall(icon.GetScript, icon, "OnLeave")
+    icon.__qctWatched = true
+    T.watchIcon = icon
+    local okSet = pcall(icon.SetScript, icon, "OnLeave", function(self, ...)
+        if type(original) == "function" then pcall(original, self, ...) end
+        pcall(T.OnIconLeave, T, self)
+    end)
+    if not okSet then icon.__qctWatched = nil end
+end
+
+---图标 OnLeave：鼠标真的离开这个图标了 → 立刻收面板
+function T:OnIconLeave(icon)
+    if self.mapHoverOwner and self.mapHoverOwner ~= icon then return end
+    if not self.mapHoverOwner and not icon.__qctWatched then return end
+
+    -- 刚接管 0.25 秒内来的 OnLeave 一律忽略：新版 Questie 在 Show 之前会先跑一次
+    -- WaypointHover.End，可能把这个图标的 OnLeave 带走，导致面板"一闪而过"
+    local now = type(GetTime) == "function" and GetTime() or 0
+    if self.lastTakeoverAt and (now - self.lastTakeoverAt) < 0.25 then
+        QCT.Log:Add("map", "忽略刚接管后的 OnLeave（去抖）")
+        return
+    end
+    self.mapHoverOwner = nil
+    self.mapHoverCursor = nil
+    self.extrasCache = nil
+    self.cycleList = nil
+    self.cycleIndex = nil
+    self.coolUntil = (type(GetTime) == "function" and GetTime() or 0) + 0.5
+    self:Hide()
+    QCT.Log:Add("map", "图标 OnLeave → 收起面板")
+end
+
 ---现在适合画悬停卡片吗？
 ---两种情况一律不画：① 详情窗开着；② 鼠标下是物品（装备/背包/商人货品）。
 ---物品那条是关键：提示框对象会被复用，`GetItem()` 已经是物品了，
@@ -2229,6 +2267,11 @@ function T:Refresh(force)
         return
     end
 
+    -- 走 Refresh 这条路的（非 Questie 图标、或接管没成功时）也要盯住图标的 OnLeave，
+    -- 这样"鼠标走开"同样能立刻收面板（1.5.76 之前只有接管路径有清理）
+    if owner and IsMapQuestIcon(owner) then
+        self:AttachIconWatch(owner)
+    end
     self:Update(state.questId)
 end
 
@@ -2864,6 +2907,8 @@ function T:Enable()
             -- 已经把这个图标的这条链画在屏幕上了：Questie 再怎么喊都不用重画。
             -- 注意必须比对「这次要画的图标」，否则换图标时会被这条提前挡掉。
             local iconNow = owner or self
+            QCT.Log:Add("map", "ShowOnTooltip | 图标:", SafeName(iconNow) or "?",
+                "| owner:", owner and (SafeName(owner) or "?") or "nil")
             local ready = T.extrasCache
             if ready and ready.icon and iconNow == ready.icon
                 and T.mapHoverOwner == ready.icon
@@ -2965,13 +3010,22 @@ function T:Enable()
         local acc, lastOwner, lastMapOpen = 0, nil, nil
         ticker:SetScript("OnUpdate", function(_, dt)
             acc = acc + dt
-            if acc < 0.12 then return end
+            if acc < 0.15 then return end
             acc = 0
+
+            -- 轻量预判：没面板、没接管、地图也没开 → 后面那些遍历/判断全部跳过。
+            -- （有人反馈"有点卡"，主要就是这些每 0.15 秒一次的全量检查）
+            local panelShown = T.panel ~= nil and T.panel:IsShown() == true
+            local mapNow = IsWorldMapOpen()
+            if not panelShown and not T.mapHoverOwner
+                and mapNow == lastMapOpen and not T.mapClosedAt then
+                return
+            end
 
             -- 地图从「开」变「关」：关图前记下的悬停目标当场作废，
             -- 详情窗也一起收起来 —— 它是「地图上按住 Shift」的产物，
             -- 地图都关了还飘在屏幕中间，玩家按 M 之后会以为关不掉。
-            local mapOpen = IsWorldMapOpen()
+            local mapOpen = mapNow
             if lastMapOpen == true and not mapOpen then
                 T.owner = nil
                 T.ownerTime = nil
@@ -3049,7 +3103,8 @@ function T:Enable()
                             if type(onEnter) == "function" then pcall(onEnter, owner) end
                         end
                     end
-                elseif gShown then
+                elseif gShown
+                    and not (T.coolUntil and GetTime() < T.coolUntil) then
                     local hoverOwner = CurrentOwner(gtip)
                     if hoverOwner and QuestieIconKind(hoverOwner) == "map" then
                         local qid = T:ResolveQuestIdFromOwner(hoverOwner)
@@ -3093,9 +3148,12 @@ function T:Enable()
                 local hover2 = gShown2 and CurrentOwner(gtip2) or nil
 
                 local elsewhere = false
-                -- 判据要用**广义**的「任务图标」：官方任务问号（暴雪 POI）不是 Questie 图标，
-                -- 用 QuestieIconKind 判断会被当成"不在图标上"，于是每帧收一次 → 面板一直闪。
-                if hover2 and not IsMapQuestIcon(hover2) then
+                -- ① 提示框压根没显示：说明鼠标已经不在任何可悬停的东西上（拖走了）→ 收
+                if not gShown2 then
+                    elsewhere = true
+                -- ② 判据要用**广义**的「任务图标」：官方任务问号（暴雪 POI）不是 Questie 图标，
+                --    用 QuestieIconKind 判断会被当成"不在图标上"，于是每帧收一次 → 面板一直闪。
+                elseif hover2 and not IsMapQuestIcon(hover2) then
                     elsewhere = true
                 elseif T.CursorPos and T.panelAtCursor then
                     local cx2, cy2 = T.CursorPos()
@@ -3121,10 +3179,11 @@ function T:Enable()
                 local cx, cy
                 if T.CursorPos then cx, cy = T.CursorPos() end
 
+                local inLog = MouseOverQuestLog()
                 local leave = false
                 if not mapOpen then
                     leave = true
-                elseif MouseOverQuestLog() then
+                elseif inLog then
                     -- 光标进了任务列表（含地图右边那个列表）：立刻交出去。
                     -- 玩家实测：从问号图标挪到右边的列表，列表跟图标挨得近、
                     -- 距离判据还在 180px 内，于是旧图标的面板被"缓存"着一直跟着鼠标。
@@ -3134,10 +3193,24 @@ function T:Enable()
                     -- 但太宽会把「隔壁列表」也算成还在图标上
                     local dx, dy = cx - T.mapHoverCursor.x, cy - T.mapHoverCursor.y
                     leave = (dx * dx + dy * dy) > (140 * 140)
+
+                    -- 再加一条硬判据：离图标中心超过 160px 就是走了。
+                    -- 玩家实测「鼠标已经离感叹号很远了面板还挂着」，只有距离一条不够。
+                    if not leave then
+                        local left, bottom, width, height = FrameRect(T.mapHoverOwner)
+                        if left then
+                            local px, py = left + width / 2, bottom + height / 2
+                            local ddx, ddy = cx - px, cy - py
+                            leave = (ddx * ddx + ddy * ddy) > (160 * 160)
+                        end
+                    end
                 end
 
                 if leave then
                     local owner = T.mapHoverOwner
+                    -- 冷却 0.8 秒：刚交还就把 Questie 的提示框叫回来，下一拍又会被我们接管，
+                    -- 面板就会"走不掉"一直显示。这段冷却期里不再接管同一个图标。
+                    T.coolUntil = GetTime() + 0.8
                     T.mapHoverOwner = nil
                     T.mapHoverCursor = nil
                     T.extrasCache = nil
@@ -3147,7 +3220,7 @@ function T:Enable()
 
                     -- 光标还在这个图标附近（且没进任务列表）：把 Questie 的提示框重新弹一次。
                     -- 如果光标已经跑到列表里，就不要再把旧图标的提示框叫回来。
-                    if owner and cx and cy and not MouseOverQuestLog() then
+                    if owner and cx and cy and not inLog then
                         local left, bottom, width, height = FrameRect(owner)
                         local near = true
                         if left then
@@ -3477,11 +3550,19 @@ function T:TryTakeOverIconTooltip(iconData, tooltip, owner)
         return false
     end
 
+    self:AttachIconWatch(icon)
+    self.lastTakeoverAt = type(GetTime) == "function" and GetTime() or 0
+
+    local sameIcon = (self.mapHoverOwner == icon)
     self.mapHoverOwner = icon
     self.lastQuestId = questId
-    if T.CursorPos then
-        local cx, cy = T.CursorPos()
-        self.mapHoverCursor = cx and { x = cx, y = cy } or nil
+    -- 只有换图标才记「接管点」。Questie 悬停期间会反复调进来，
+    -- 每次都写就会把锚点一路跟着鼠标走，距离判据永远为 0 → 面板永远不消失。
+    if not sameIcon or not self.mapHoverCursor then
+        if T.CursorPos then
+            local cx, cy = T.CursorPos()
+            self.mapHoverCursor = cx and { x = cx, y = cy } or nil
+        end
     end
     QCT.Log:Add("map", "拦下 Questie 的提示框 | 任务:", questId, "| 图标:", SafeName(icon) or "?")
     return true, questId, icon
